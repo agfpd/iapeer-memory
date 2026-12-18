@@ -19,11 +19,10 @@ name: Publish
 # publishes leaves core published alone, and a re-dispatch skips an already
 # published core whose registry integrity equals the accepted archive.
 #
-# Dispatch from main (`gh workflow run publish.yml --ref main -f tag=… -f
-# core_sha256=… -f facade_sha256=…`): the workflow file is main's, the tag is
-# checked out for the test gate. The OIDC claim names this file, which is what
-# the trusted-publisher config matches.
-#
+# Run scripts/release-mac.sh first; see .github/RELEASE.md.
+# PM receipt binds the native gate to the tag commit and both accepted hashes.
+# Only the isolated publishing job can request OIDC; no checkout in that job.
+
 # Provenance needs `repository.url` == this repo in each archive's package.json
 # (with `directory` for the monorepo subfolder). An archive without it is
 # published with provenance OFF rather than rebuilt.
@@ -40,23 +39,30 @@ on:
       facade_sha256:
         description: 'SHA-256 of the PM-accepted facade archive (64 hex)'
         required: true
+      mac_receipt:
+        description: 'PM confirms successful local Mac gate: paste its receipt'
+        required: true
+      dry_run:
+        description: 'Verify only (no OIDC or publish)'
+        type: boolean
+        default: true
+        required: true
 
 permissions:
-  id-token: write # OIDC for npm trusted publishing
-  contents: read # checkout + release asset download
+  contents: read
 
 concurrency:
-  group: npm-publish
+  group: ${{ inputs.dry_run && github.run_id || 'npm-publish' }}
   cancel-in-progress: false
 
+env:
+  TAG: ${{ inputs.tag }}
+  CORE_SHA256: ${{ inputs.core_sha256 }}
+  FACADE_SHA256: ${{ inputs.facade_sha256 }}
+
 jobs:
-  publish:
-    runs-on: macos-latest
-    env:
-      TAG: ${{ inputs.tag }}
-      CORE_SHA256: ${{ inputs.core_sha256 }}
-      FACADE_SHA256: ${{ inputs.facade_sha256 }}
-      GH_TOKEN: ${{ github.token }}
+  verify:
+    runs-on: ubuntu-latest
     steps:
       - name: Validate inputs
         run: |
@@ -64,30 +70,15 @@ jobs:
           for h in "$CORE_SHA256" "$FACADE_SHA256"; do
             [[ "$h" =~ ^[0-9a-f]{64}$ ]] || { echo "sha256 must be 64 lowercase hex" >&2; exit 1; }
           done
+          [[ "$GITHUB_REF" == refs/heads/main ]]
       - uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ inputs.tag }}
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
-          package-manager-cache: false # never cache in release builds
-      - run: npm install -g npm@latest # trusted publishing needs npm >= 11.5.1
-      - name: Tag matches both manifests and the exact core pin
-        run: |
-          fv="$(node -p "require('./package/package.json').version")"
-          cv="$(node -p "require('./core/package.json').version")"
-          pin="$(node -p "require('./package/package.json').dependencies['@agfpd/iapeer-memory-core']")"
-          [ "$TAG" = "v$fv" ] || { echo "tag $TAG != facade $fv" >&2; exit 1; }
-          [ "$fv" = "$cv" ] || { echo "facade $fv != core $cv" >&2; exit 1; }
-          [ "$pin" = "$fv" ] || { echo "facade pins core '$pin', expected exact $fv" >&2; exit 1; }
-      - name: Test gate on the tagged source
-        run: |
-          bun install --frozen-lockfile
-          bun run test
-          bun run typecheck
-      - name: Fetch both accepted archives and verify their bytes
+          fetch-depth: 0
+          persist-credentials: false
+      - &archives
+        name: Fetch both accepted archives and verify their bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           ver="${TAG#v}"
           dir="$RUNNER_TEMP/release"
@@ -113,6 +104,43 @@ jobs:
           verify "agfpd-iapeer-memory-core-${ver}.tgz" "$CORE_SHA256" "@agfpd/iapeer-memory-core" CORE
           verify "agfpd-iapeer-memory-${ver}.tgz" "$FACADE_SHA256" "@agfpd/iapeer-memory" FACADE
           echo "VER=$ver" >> "$GITHUB_ENV"
+      - name: Verify tag ancestry, Mac receipt and every packaged file
+        env:
+          MAC_RECEIPT: ${{ inputs.mac_receipt }}
+        run: |
+          sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
+          echo "$TAG points to $sha"
+          receipt=$(printf 'mac-v1 %s %s %s %s\n' "$TAG" "$sha" "$CORE_SHA256" "$FACADE_SHA256" | sha256sum | cut -d' ' -f1)
+          [[ "$MAC_RECEIPT" == "$receipt" ]] || { echo "Mac receipt mismatch"; exit 1; }
+          python3 -I scripts/verify-release.py "$sha" "$VER" "$RUNNER_TEMP/release"
+      - name: Compare any existing registry versions (read only)
+        run: |
+          check() {
+            status=$(curl -sS -o "$RUNNER_TEMP/meta.json" -w '%{http_code}' "https://registry.npmjs.org/@agfpd%2f$1/$VER")
+            if [[ "$status" == 404 ]]; then echo "$1@$VER not yet published"; return; fi
+            [[ "$status" == 200 ]]
+            got=$(jq -er .dist.integrity "$RUNNER_TEMP/meta.json")
+            [[ "$got" == "$2" ]] || { echo "$1 registry integrity mismatch"; exit 1; }
+            echo "$1@$VER registry integrity matches"
+          }
+          check iapeer-memory-core "$CORE_INTEGRITY"
+          check iapeer-memory "$FACADE_INTEGRITY"
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && inputs.dry_run == false && github.event.inputs.dry_run == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false # never cache in release builds
+      - *archives
       - name: Publish core, then facade (exact archives)
         run: |
           publish() { # <name> <tgz> <provenance> <want-integrity>
@@ -122,7 +150,7 @@ jobs:
               echo "$1@$VER already published with the accepted bytes — skipping"
               return
             fi
-            NPM_CONFIG_PROVENANCE="$3" npm publish "$2" --access public
+            NPM_CONFIG_PROVENANCE="$3" npm publish "$2" --access public --ignore-scripts --registry=https://registry.npmjs.org
           }
           publish "@agfpd/iapeer-memory-core" "$CORE_TGZ" "$CORE_PROV" "$CORE_INTEGRITY"
           publish "@agfpd/iapeer-memory" "$FACADE_TGZ" "$FACADE_PROV" "$FACADE_INTEGRITY"

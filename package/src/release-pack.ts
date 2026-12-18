@@ -98,8 +98,8 @@ export function main(): void {
   console.log(`  ${path.basename(coreTgz)}  sha256 ${coreSha}`);
   console.log(`  ${path.basename(facadeTgz)}  sha256 ${facadeSha}`);
   console.log(`  local: ${out}`);
-  console.log(`publish (PM, after acceptance):`);
-  console.log(`  gh workflow run publish.yml --ref main -f tag=${tag} -f core_sha256=${coreSha} -f facade_sha256=${facadeSha}`);
+  console.log(`Mac gate (PM, after acceptance, from repo root; see .github/RELEASE.md):`);
+  console.log(`  bash scripts/release-mac.sh ${tag} ${coreSha} ${facadeSha}`);
 }
 
 if (import.meta.main) main();
